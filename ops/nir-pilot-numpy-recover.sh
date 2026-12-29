@@ -77,7 +77,7 @@ from pathlib import Path
 root=Path('/opt/mapsurvey-native/private')
 original=(root/'requirements-hashed.txt').read_text()
 rows=original.splitlines()
-indices=[i for i,line in enumerate(rows) if line.startswith('numpy==2.5.4 ')]
+indices=[i for i,line in enumerate(rows) if (line.startswith('numpy==2.5.4 ') or line.startswith('numpy==2.5.4;'))]
 assert len(indices)==1, 'Expected exactly one original locked NumPy 2.5.4 requirement'
 rows[indices[0]]='numpy==2.3.5 --hash=sha256:0d8163f43acde9a73c2a33605353a4f1bc4798745a8b1d73183b28e5b435ae28'
 (root/'requirements-effective-x86-compat.txt').write_text('\n'.join(rows)+'\n')
