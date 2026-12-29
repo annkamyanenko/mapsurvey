@@ -157,6 +157,24 @@ def csvints(text):
     return [int(x) for x in text.split(',') if x.strip()]
 
 
+def select_demographics(plans, explicit_source_id=None):
+    # Compare every original to the latest only to detect disagreement. The
+    # owner may explicitly select ONE complete general block, never silently
+    # mix answers from multiple attempts. No values are emitted.
+    latest=plans[-1]
+    latest_general=latest[2]
+    differences=sorted({code for plan in plans[:-1] for code,a in plan[2].items()
+                        if answer_values(a)!=answer_values(latest_general[code])})
+    if explicit_source_id is None:
+        assert not differences,'Demographics differ at codes '+','.join(differences)+'; ask owner before merge'
+        chosen=latest
+    else:
+        candidates=[plan for plan in plans if plan[0].pk==explicit_source_id]
+        assert len(candidates)==1,'Demographic source must be one selected source session'
+        chosen=candidates[0]
+    return chosen,differences
+
+
 def import_selected(preview,prod,args):
     assert prod.status=='published' and production_enabled(prod)
     assert args.manifest and args.expect_rows and args.expect_points,'Explicit manifest and expected counts are required'
@@ -174,25 +192,27 @@ def import_selected(preview,prod,args):
         key=f'{prod.uuid}:'+','.join(map(str,sorted(ids)))
         plans=[import_plan(preview,prod,s,r,n) for s,r,n in zip(ids,row_counts,point_counts)]
         plans.sort(key=lambda plan:(plan[0].end_datetime,plan[0].pk))
-        latest=plans[-1]; latest_general=latest[2]
-        # Never choose between inconsistent personal-block answers silently.
-        for plan in plans[:-1]:
-            differences=[c for c,a in plan[2].items() if answer_values(a)!=answer_values(latest_general[c])]
-            assert not differences,'Demographics differ at codes '+','.join(differences)+'; ask owner before merge'
+        chosen,mismatch_codes=select_demographics(plans,args.demographics_from_session)
+        chosen_general=chosen[2]
         points_total=sum(point_counts);merged_expected=7+15*points_total
-        target=latest[5]
-        incomplete=set().union(*(plan[6] for plan in plans))
+        target=chosen[5]
+        # All original point blanks are retained. The seven general answers
+        # come from the single selected source, including any original blanks.
+        general_codes=set(chosen_general)
+        incomplete=(set().union(*(plan[6]-general_codes for plan in plans))
+                    | (chosen[6]&general_codes))
         for other_key,record in records.items():
             if other_key!=key and record.get('target_uuid')==str(prod.uuid):
                 overlap=set(record.get('source_sessions',[]))&set(ids)
                 assert not overlap,'A selected source was already reserved/imported in another merge'
-        print('MERGE PRECHECK:',len(ids),'completed source sessions;',points_total,'points;',merged_expected,'rows after deduplicating identical demographics; missing required codes:',len(incomplete),flush=True)
+        print('MERGE PRECHECK:',len(ids),'completed source sessions;',points_total,'points;',merged_expected,'rows; chosen demographics source:',chosen[0].pk,'; mismatch codes:',mismatch_codes,'; missing required codes:',len(incomplete),flush=True)
         if args.dry_run_import: print('IMPORT DRY RUN: no response or manifest record written.');return
         if key not in records:
-            records[key]={'source_sessions':sorted(ids),'source_versions':{str(plan[0].pk):plan[0].survey.version_number for plan in plans},'target_uuid':str(prod.uuid),'tag':'pilot-import-'+secrets.token_hex(16),'rows':merged_expected,'points':points_total,'state':'pending'}
+            records[key]={'source_sessions':sorted(ids),'source_versions':{str(plan[0].pk):plan[0].survey.version_number for plan in plans},'target_uuid':str(prod.uuid),'demographics_source_session':chosen[0].pk,'demographics_mismatch_codes':mismatch_codes,'tag':'pilot-import-'+secrets.token_hex(16),'rows':merged_expected,'points':points_total,'state':'pending'}
             private_save(path,records)
         rec=records[key]
         assert rec['rows']==merged_expected and rec['points']==points_total
+        assert rec.get('demographics_source_session')==chosen[0].pk and rec.get('demographics_mismatch_codes')==mismatch_codes,'Existing private manifest demographic choice differs; stop before duplicate/change'
         existing=list(SurveySession.objects.filter(survey=prod,tags__contains=[rec['tag']]))
         assert len(existing)<=1,'Duplicate import marker; stop'
         if existing:
@@ -204,9 +224,9 @@ def import_selected(preview,prod,args):
             with transaction.atomic():
                 now=timezone.now()
                 tags=['researcher-pilot','imported-preview',rec['tag']]+(['legacy-incomplete'] if incomplete else [])
-                new=SurveySession.objects.create(survey=prod,start_datetime=now,end_datetime=now,last_activity_at=now,language=latest[0].language,source=SurveySession.SOURCE_OTHER,opened_by_kind=SurveySession.OPENED_BY_OWNER,tags=tags,notes='Researcher pilot response merged from authorized preview; exclude from external-respondent count unless explicitly included. Any original unanswered fields are retained.')
+                new=SurveySession.objects.create(survey=prod,start_datetime=now,end_datetime=now,last_activity_at=now,language=chosen[0].language,source=SurveySession.SOURCE_OTHER,opened_by_kind=SurveySession.OPENED_BY_OWNER,tags=tags,notes='Researcher pilot response merged from authorized preview; exclude from external-respondent count unless explicitly included. Any original unanswered fields are retained.')
                 pairs=[]
-                for a in latest_general.values():
+                for a in chosen_general.values():
                     b=Answer.objects.create(survey_session=new,question=target[a.question.code],**answer_values(a));pairs.append((a,b.pk,None))
                 for _,_,_,points,children,_,_ in plans:
                     for a in points:
@@ -231,7 +251,8 @@ def main():
     p.add_argument('--name',default='nir-production')
     mode=p.add_mutually_exclusive_group();mode.add_argument('--prepare',action='store_true');mode.add_argument('--publish',action='store_true');mode.add_argument('--import-session-ids')
     p.add_argument('--expect-rows');p.add_argument('--expect-points');p.add_argument('--manifest');p.add_argument('--dry-run-import',action='store_true')
-    a=p.parse_args(); preview_id=os.environ.get('MAPSURVEY_RESUME_SURVEY_UUID','');prod_id=os.environ.get('MAPSURVEY_PRODUCTION_SURVEY_UUID','')
+    p.add_argument('--demographics-from-session',type=int,help='Explicit owner-selected source for the entire seven-field general block; must be among --import-session-ids')
+    a=p.parse_args(); assert a.demographics_from_session is None or a.import_session_ids,'Demographic override only for selected merge'; preview_id=os.environ.get('MAPSURVEY_RESUME_SURVEY_UUID','');prod_id=os.environ.get('MAPSURVEY_PRODUCTION_SURVEY_UUID','')
     assert preview_id and preview_id!=prod_id,'Separate configured IDs required'
     preview=SurveyHeader.objects.get(uuid=preview_id,is_canonical=True,status='published');assert preview.version_number==a.expect_version
     assert_structure(preview);assert preview.created_by is not None and pilot_enabled(preview)
