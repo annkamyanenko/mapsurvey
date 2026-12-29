@@ -1,0 +1,180 @@
+diff --git a/survey/assets/css/respondent_mobile_ux.css b/survey/assets/css/respondent_mobile_ux.css
+new file mode 100644
+index 0000000..5cbc096
+--- /dev/null
++++ b/survey/assets/css/respondent_mobile_ux.css
+@@ -0,0 +1,27 @@
++/* Scoped mobile respondent controls, separate from creator and session code. */
++@media (max-width:768px) {
++  #info_page #title {font-size:clamp(17px,4.6vw,20px);line-height:1.28;overflow-wrap:anywhere;}
++  #info_page .header {padding:14px 18px 7px;line-height:1.3;}
++  #info_page .subheading h1,#info_page .subheading h2 {font-size:clamp(18px,5vw,22px);line-height:1.24;margin:6px 0 10px;}
++  #info_page .subheading h3 {font-size:17px;line-height:1.25;}
++  #info_page .subheading p {font-size:14px;line-height:1.45;}
++  #info_page .question-group__title,.leaflet-popup-content .question-group__title {font-size:16px;line-height:1.25;}
++  /* Keep hidden native controls at their visible label, not at an implicit
++     static/offscreen coordinate. iOS scrolls focused controls into view. */
++  #info_page .question-card label:has(> input[type="radio"]),#info_page .question-card label:has(> input[type="checkbox"]),
++  .leaflet-popup-content .question-card label:has(> input[type="radio"]),.leaflet-popup-content .question-card label:has(> input[type="checkbox"]) {position:relative;}
++  #info_page .question-card label > input[type="radio"],#info_page .question-card label > input[type="checkbox"],
++  .leaflet-popup-content .question-card label > input[type="radio"],.leaflet-popup-content .question-card label > input[type="checkbox"] {position:absolute;inset:auto;top:50%;left:50%;width:1px;height:1px;margin:0;transform:none;}
++  #info_page,.leaflet-popup-content {overflow-anchor:none;}
++  .leaflet-popup-content form[data-ms-wizard="1"] .ms-step-inactive {display:none!important;}
++  .leaflet-popup-content form[data-ms-wizard="1"] [hidden] {display:none!important;}
++  .ms-mobile-step-progress {font-size:13px!important;font-weight:600;line-height:1.35;color:#475569;padding:5px 0 12px;border-bottom:1px solid #e4e6eb;margin-bottom:12px;}
++  .ms-mobile-step-nav {display:flex;gap:8px;justify-content:space-between;margin-top:12px;padding:8px 0;background:white;}
++  .ms-mobile-step-nav .btn {flex:1;min-height:44px;font-size:15px;}
++  .leaflet-popup-content form[data-ms-wizard="1"] .layer-controls {align-items:stretch;margin-top:6px;flex-wrap:wrap;}
++  .leaflet-popup-content .layer-controls .ms-compact-control {flex:0 0 42px;min-width:42px;font-size:14px;padding:8px 6px;}
++  .leaflet-popup-content .layer-controls .ms-save-place {flex:1 1 130px;font-size:15px;min-height:44px;white-space:normal;}
++  .ms-map-finish-gate {font-size:13px;text-align:left;line-height:1.45;margin:4px 0 8px;}
++  .ms-map-finish-gate .btn {width:100%;min-height:44px;white-space:normal;font-size:14px;}
++  #navig_buttons .ms-early-finish {display:none!important;}
++}
+diff --git a/survey/assets/js/respondent_mobile_ux.js b/survey/assets/js/respondent_mobile_ux.js
+new file mode 100644
+index 0000000..2e94935
+--- /dev/null
++++ b/survey/assets/js/respondent_mobile_ux.js
+@@ -0,0 +1,86 @@
++/* Respondent-only progressive presentation. No new fields, names, storage or
++ * required rules. All questions stay mounted and enabled for the existing
++ * feature serializer. Complex/conditional forms keep upstream presentation. */
++(function () {
++    'use strict';
++    function mobile() { return window.matchMedia('(max-width: 768px)').matches; }
++    function tr(en, ru) { return /^ru/i.test(document.documentElement.lang) ? ru : en; }
++    function button(text, cls) {
++        var b=document.createElement('button');b.type='button';b.className=cls;b.textContent=text;return b;
++    }
++    function kind(card) {
++        if (card.classList.contains('question-card--scale')) return 'rating';
++        if (card.querySelector('textarea')) return 'text';
++        if (card.querySelector('input[type="checkbox"]')) return 'multi';
++        if (card.querySelector('input[type="radio"],select')) return 'choice';
++        return 'other';
++    }
++    function popupWizard(popup) {
++        if (!mobile() || !popup) return;
++        var form=popup.querySelector('form'), controls=form && form.querySelector('.layer-controls');
++        if (!form || !controls || form.dataset.msWizard) return;
++        var cards=Array.from(form.querySelectorAll('.question-card[data-field-name]'));
++        var groups=Array.from(form.querySelectorAll('.question-group'));
++        // Only the simple long grouped point questionnaire pattern is eligible.
++        // A conditional/required/upload/ranking/budget form retains upstream UX.
++        var rules=document.getElementById('section-data');
++        var raw=rules && rules.dataset.popupVisibilityRules;
++        try { if (raw && Object.keys(JSON.parse(raw)).length) return; } catch (_) { return; }
++        if (cards.length < 6 || groups.length < 2 || form.querySelector('[data-required="true"], .question-group--collapsible, [data-ranking], [data-fu-init], .budget, input[type="file"]')) return;
++        var types=cards.map(kind);
++        var firstRating=types.indexOf('rating'), endRating=firstRating;
++        while (endRating>=0 && types[endRating]==='rating') endRating++;
++        // Preserve order: leading place type + narrative, values, consecutive
++        // rating statements, remaining fields. If the structure is different,
++        // do not impose these semantic steps on another questionnaire.
++        if (types[0]!=='choice' || types[1]!=='text' || types[2]!=='multi' || firstRating!==3 || endRating<=firstRating || endRating===cards.length) return;
++        var steps=[cards.slice(0,2),cards.slice(2,3),cards.slice(3,endRating),cards.slice(endRating)];
++        var titles=[tr('About this place','О месте'),tr('What makes it important','Ценности места'),tr('Attachment to this place','Привязанность к месту'),tr('Visit and future','Посещение и развитие')];
++        var progress=document.createElement('div');progress.className='ms-mobile-step-progress';progress.setAttribute('aria-live','polite');
++        var nav=document.createElement('div');nav.className='ms-mobile-step-nav';
++        var back=button(tr('Back','Назад'),'btn btn-outline-primary ms-step-back');
++        var next=button(tr('Next','Далее'),'btn btn-primary ms-step-next');
++        var apply=controls.querySelector('.layer-apply'); if (!apply) return;
++        // Existing save/apply stays in its original form and handler. The
++        // same action is presented as a labelled button at the final step.
++        apply.textContent=tr('Save place','Сохранить место');apply.classList.add('ms-save-place');
++        var otherControls=Array.from(controls.querySelectorAll('.layer-delete,.layer-edit'));
++        form.insertBefore(progress,form.firstChild);nav.append(back,next);form.insertBefore(nav,controls);
++        form.dataset.msWizard='1';
++        var current=0;
++        function show(index, intentional) {
++            current=index;
++            cards.forEach(function (c) { c.classList.toggle('ms-step-inactive',steps[index].indexOf(c)===-1); });
++            // Groups are not recreated or reparented; conditional visibility's
++            // hidden attribute and disabled fields remain independent.
++            groups.forEach(function(g){g.classList.toggle('ms-step-inactive',!steps[index].some(function(c){return g.contains(c);}));});
++            progress.textContent=titles[index]+' · '+(index+1)+' / '+steps.length;
++            back.hidden=index===0;next.hidden=index===steps.length-1;
++            apply.classList.toggle('ms-step-inactive',index!==steps.length-1);
++            otherControls.forEach(function(b){
++                b.classList.add('ms-compact-control');
++                var label=b.classList.contains('layer-delete')?tr('Delete place','Удалить место'):tr('Move place','Переместить место');
++                b.setAttribute('aria-label',label);b.title=label;
++            });
++            form.dispatchEvent(new CustomEvent('ms:popup-content-changed',{bubbles:true,detail:{stepNavigation:!!intentional}}));
++            if(intentional){var content=popup.querySelector('.leaflet-popup-content');if(content)content.scrollTop=0;}
++        }
++        back.addEventListener('click',function(e){e.preventDefault();if(current>0)show(current-1,true);});
++        next.addEventListener('click',function(e){e.preventDefault();if(current<steps.length-1)show(current+1,true);});
++        show(0,false);
++    }
++    function finishReview(section) {
++        if (!mobile() || !section || section.dataset.layout!=='map' || section.dataset.sectionCurrent!==section.dataset.sectionTotal || !section.querySelector('.geo-block')) return;
++        var submit=section.querySelector('#navig_buttons input.next_button[type="submit"]');
++        if (!submit || section.querySelector('.ms-map-finish-gate')) return;
++        var gate=document.createElement('div');gate.className='ms-map-finish-gate';
++        var msg=document.createElement('p');msg.textContent=tr('Add all the places you want. Finish only when you are done marking.','Добавьте все значимые места. Когда закончите отмечать, можно завершить опрос.');
++        var done=button(tr('Done marking','Закончить работу с картой'),'btn btn-outline-primary ms-map-done');
++        var cancel=button(tr('Keep marking','Продолжить отмечать места'),'btn btn-link ms-map-continue');cancel.hidden=true;
++        gate.append(msg,done,cancel);submit.parentNode.insertBefore(gate,submit);
++        submit.classList.add('ms-early-finish');
++        function review(on){submit.classList.toggle('ms-early-finish',!on);done.hidden=on;cancel.hidden=!on;msg.textContent=on?tr('Ready to submit? You can still add or edit places.','Все места отмечены? Можно отправить ответы или вернуться к карте.') : tr('Add all the places you want. Finish only when you are done marking.','Добавьте все значимые места. Когда закончите отмечать, можно завершить опрос.');}
++        done.addEventListener('click',function(){review(true);});cancel.addEventListener('click',function(){review(false);});
++    }
++    window.RespondentMobileUX={initPointPopup:popupWizard,initFinishReview:finishReview};
++})();
+diff --git a/survey/templates/base_survey_template.html b/survey/templates/base_survey_template.html
+index ee73a5f..426c393 100644
+--- a/survey/templates/base_survey_template.html
++++ b/survey/templates/base_survey_template.html
+@@ -29,6 +29,8 @@ locale. dir follows the same language (#865); the map keeps ltr in main.css.{% e
+     {% if FILE_UPLOAD_QUESTIONS %}<script type="text/javascript" src="{% static 'js/file_upload.js' %}"></script>{% endif %}
+ 
+     <link rel="stylesheet" type="text/css" href="{% static 'css/main.css' %}">
++    <link rel="stylesheet" type="text/css" href="{% static 'css/respondent_mobile_ux.css' %}">
++    <script src="{% static 'js/respondent_mobile_ux.js' %}"></script>
+     <link rel="stylesheet" href="https://unpkg.com/leaflet@1.4.0/dist/leaflet.css"
+    integrity="sha512-puBpdR0798OZvTTbP4A8Ix/l+A4dHDD0DGqYW6RQ+9jxkRFclaxxQb/SJAWZfWAkuyeQUytO7+7N4QKrDh+drA=="
+    crossorigin=""/>
+@@ -263,11 +265,21 @@ effective area as #section-data[data-study-area] (config only, the outline comes
+     map.on('popupclose', function (e) { if (_openPopup === e.popup) _openPopup = null; });
+     // Layout only: popup.update() would re-set string content through
+     // innerHTML and wipe the form the respondent is filling in.
+-    document.addEventListener('ms:popup-content-changed', function () {
++    document.addEventListener('ms:popup-content-changed', function (event) {
+         var p = _openPopup;
+         if (!p || !p.isOpen() || !p._updateLayout) return;
++        var content = p.getElement() && p.getElement().querySelector('.leaflet-popup-content');
++        var wizard = content && content.querySelector('form[data-ms-wizard="1"]');
++        var stepNavigation = event.detail && event.detail.stepNavigation;
++        // In the simple mobile wizard, ordinary answer changes do not change
++        // the layout. ConditionalVisibility still emits on every change.
++        var initialWizardLayout = wizard && !wizard.dataset.msMeasured;
++        if (wizard && !stepNavigation && !initialWizardLayout) return;
++        if (wizard) wizard.dataset.msMeasured = '1';
++        var scroll = content ? content.scrollTop : 0;
+         p._updateLayout();
+         p._updatePosition();
++        if (content) content.scrollTop = stepNavigation ? 0 : scroll;
+     });
+ 
+     // Leaflet derives every projection from getSize(). On a hidden container
+@@ -1169,6 +1181,9 @@ effective area as #section-data[data-study-area] (config only, the outline comes
+             currentQ = null;
+             refreshGeoQuestionUI();
+         })
++        if (tempLayer instanceof L.Marker && window.RespondentMobileUX) {
++            window.RespondentMobileUX.initPointPopup($popup[0]);
++        }
+     }
+ 
+     function onPopupClose(){
+@@ -1698,6 +1713,8 @@ effective area as #section-data[data-study-area] (config only, the outline comes
+         restoreGeoAnswers(existingGeoAnswers);
+         refreshGeoQuestionUI();
+ 
++        if (window.RespondentMobileUX) window.RespondentMobileUX.initFinishReview(dataEl);
++
+         // 6a. Objects-on-the-map blocks: list ↔ map ↔ popup (layer_objects_block.html)
+         if (window.initLayerObjectBlocks) window.initLayerObjectBlocks();
+ 
