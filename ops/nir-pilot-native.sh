@@ -169,13 +169,15 @@ step 'Dedicated PostgreSQL 15 cluster, localhost only, no existing cluster chang
 if ! pg_lsclusters -h | awk '{print $1 "/" $2}' | grep -Fxq "15/$PGCLUSTER"; then
  pg_createcluster 15 "$PGCLUSTER" --port "$PGPORT" --start-conf=auto -- --auth-local=peer --auth-host=scram-sha-256
  printf '%s\n' 15/$PGCLUSTER > "$BASE/private/pg-cluster"
- pg_conftool 15 "$PGCLUSTER" set listen_addresses "'127.0.0.1'"
+ pg_conftool 15 "$PGCLUSTER" set listen_addresses 127.0.0.1
+ # Debian pg_conftool may render dotted IPv4 unquoted; set the actual config literal.
+ sed -i "s/^listen_addresses[[:space:]]*=.*/listen_addresses = '127.0.0.1'/" "/etc/postgresql/15/$PGCLUSTER/postgresql.conf"
  pg_conftool 15 "$PGCLUSTER" set shared_buffers '64MB'
  pg_conftool 15 "$PGCLUSTER" set max_connections '20'
  pg_conftool 15 "$PGCLUSTER" set work_mem '2MB'
  pg_conftool 15 "$PGCLUSTER" set maintenance_work_mem '32MB'
  pg_conftool 15 "$PGCLUSTER" set autovacuum_max_workers '1'
- pg_conftool 15 "$PGCLUSTER" set password_encryption "'scram-sha-256'"
+ pg_conftool 15 "$PGCLUSTER" set password_encryption scram-sha-256
 else [[ "$(cat "$BASE/private/pg-cluster" 2>/dev/null || true)" == "15/$PGCLUSTER" ]] || fail 'Named PG cluster already exists from other work; no changes.'; fi
 systemctl daemon-reload; systemctl enable --now "postgresql@15-$PGCLUSTER.service"
 pg_isready -h 127.0.0.1 -p "$PGPORT" -d postgres
