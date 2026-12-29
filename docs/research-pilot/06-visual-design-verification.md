@@ -1,0 +1,9 @@
+# Respondent visual design adaptation (2026-12-29)
+
+The first owner test produced one completed anonymous pilot session with two points, two text answers, and 37 total answer rows. Counts were verified without exposing the content. The original owner pilot cannot be included in the eventual research dataset.
+
+Feedback: the original mobile sidebar covered nearly all the map, the typography and button hierarchy were unclear, and the card had excess vertical space. The pilot-scoped visual design uses a centered mobile map panel (about 60% maximum viewport height), a full-size map behind it, clear hierarchy, restrained dark teal and white, compact secondary actions, and consistent typography across demographic form, map, point questions and thank-you page. Existing questions, order and required flags are unchanged. Service microcopy is shortened. The custom birth-year dropdown now restores its visible label alongside its stored value on browser reload.
+
+Component checking: Chromium 390×844, actual Leaflet, centered panel approximately 351×468, show/hide map interaction, four point-card steps (2/1/9/2), unchanged scroll while selecting a rating (1632→1632), restored synthetic map answers and visible dropdown label. Map backgrounds in preview images were schematic; the deployed basemap remains unchanged.
+
+Deployment: `ops/respondent-pilot-design.patch` is incremental over the combined mobile/resume patch. `ops/deploy-pilot-design.sh` creates a private database/source/environment backup and preserves source permissions. The actual leased VPS verified the new static asset, body scope, Django and secure private page; unauthenticated gateway remained closed. A second isolated synthetic HTTPS test confirmed seven general answers and same session/step on re-entry. No database rows were deleted or published. Real device visual acceptance is pending.
