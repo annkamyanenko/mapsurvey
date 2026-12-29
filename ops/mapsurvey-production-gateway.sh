@@ -47,7 +47,12 @@ end=text.find('\n server {',start+1)
 if end<0: end=len(text)-2
 block=text[start:end]
 gate='  location / {\n   if ($http_cookie !~ "(^|;[ ]*)__Host-ms_preview='+cookie+'(;|$)") { return 404; }'
-assert block.count(gate)==1, 'Unexpected private gate; refusing to alter.'
+# The installed audited config includes this exact descriptive comment.
+# Accept only these two exact spellings of the original cookie gate.
+documented_gate=gate.replace('  location / {\n','  location / {\n   # Every app endpoint (including assets and administration) is cookie-gated.\n',1)
+matches=[candidate for candidate in (gate,documented_gate) if block.count(candidate)==1]
+assert len(matches)==1, 'Unexpected private gate; refusing to alter.'
+gate=matches[0]
 assert block.count('location = /preview/'+token)==1
 assert 'proxy_set_header X-Mapsurvey-Production' not in block
 # Keep existing preview cookie gate but force marker to preview, ignoring inbound header.
