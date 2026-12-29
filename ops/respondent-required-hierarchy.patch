@@ -1,0 +1,123 @@
+diff --git a/survey/assets/css/respondent_pilot_design.css b/survey/assets/css/respondent_pilot_design.css
+index c44144a..b5e8c6c 100644
+--- a/survey/assets/css/respondent_pilot_design.css
++++ b/survey/assets/css/respondent_pilot_design.css
+@@ -209,3 +209,14 @@ body[data-pilot-ui] #info_page .btn:focus,body[data-pilot-ui] .ms-point-sheet .b
+ body[data-pilot-ui] .ms-sheet-required {font-size:13px;font-weight:600;line-height:1.35;color:#333;border-left:2px solid #444;padding:5px 8px;margin:6px 0 0}
+ body[data-pilot-ui] .ms-point-sheet .question-card--invalid {outline:1px solid #555;outline-offset:3px;box-shadow:none!important;border-radius:4px}
+ body[data-pilot-ui] .ms-sheet-required[hidden] {display:none!important}
++
++/* One typographic hierarchy; required marks are the only color accent. */
++body[data-pilot-ui] .ms-required-star {color:#b32626;font-size:.86em;font-weight:650;margin-inline-start:0;line-height:1;vertical-align:baseline;display:inline;white-space:nowrap}
++body[data-pilot-ui] .drawbutton .ms-required-star {color:#ffaaaa}
++body[data-pilot-ui] .question-group__title {font-size:19px;line-height:1.24;font-weight:700;letter-spacing:-.02em;color:#151515}
++body[data-pilot-ui] .question-card > label {font-size:15px;line-height:1.38;font-weight:600;letter-spacing:0}
++body[data-pilot-ui] .ms-sheet-top .ms-mobile-step-progress {display:flex;flex-wrap:wrap;column-gap:5px;align-items:baseline;font-size:19px!important;line-height:1.22;font-weight:700;letter-spacing:-.025em}
++body[data-pilot-ui] .ms-step-counter {font-size:12px;line-height:1.3;font-weight:600;letter-spacing:0;color:#606060;white-space:nowrap}
++body[data-pilot-ui] .ms-point-sheet .ms-redundant-heading,body[data-pilot-ui] .ms-point-sheet .ms-redundant-group-head {display:none!important}
++body[data-pilot-ui] .ms-point-sheet .question-group__head:not(.ms-redundant-group-head) {padding:0 0 9px}
++body[data-pilot-ui] .ms-point-sheet .question-group__desc {font-size:13px;line-height:1.42;color:#555}
+diff --git a/survey/assets/js/respondent_mobile_ux.js b/survey/assets/js/respondent_mobile_ux.js
+index e6050da..c504803 100644
+--- a/survey/assets/js/respondent_mobile_ux.js
++++ b/survey/assets/js/respondent_mobile_ux.js
+@@ -8,6 +8,35 @@
+     function button(text, cls) {
+         var b=document.createElement('button');b.type='button';b.className=cls;b.textContent=text;return b;
+     }
++    // Respondent presentation only. Never alter the stored questionnaire,
++    // choice codes, input labels' for= attributes, or original answer values.
++    function stripNumberPrefix(element) {
++        if(!element)return;
++        var walker=document.createTreeWalker(element,NodeFilter.SHOW_TEXT);
++        var node;while((node=walker.nextNode())){
++            if(!node.nodeValue.trim())continue;
++            node.nodeValue=node.nodeValue.replace(/^\s*\d{1,3}\s*(?:\/\s*|[.)]\s+)(?=\S)/u,'');
++            break;
++        }
++    }
++    function addRequiredStar(label) {
++        if(!label||label.querySelector('.ms-required-star'))return;
++        // A literal trailing * from existing presentation is replaced, not
++        // duplicated. Preserve every other part of the title markup.
++        var walker=document.createTreeWalker(label,NodeFilter.SHOW_TEXT), node, last;
++        while((node=walker.nextNode()))if(node.nodeValue.trim())last=node;
++        if(last)last.nodeValue=last.nodeValue.replace(/\s*\*+\s*$/,'').replace(/\s+$/,'');
++        var star=document.createElement('span');star.className='ms-required-star';star.textContent='\u00a0*';star.setAttribute('aria-hidden','true');
++        var accessible=document.createElement('span');accessible.className='sr-only ms-required-description';accessible.textContent=tr(' (required)',' (обязательный вопрос)');
++        label.append(star,accessible);
++    }
++    function decorateQuestionUI(root) {
++        if(!root||!document.body.hasAttribute('data-pilot-ui'))return;
++        root.querySelectorAll('#title,.question-group__title,.question-card > label,.geo-question-title').forEach(stripNumberPrefix);
++        root.querySelectorAll('.question-card[data-required="true"] > label').forEach(addRequiredStar);
++        root.querySelectorAll('.geo-block').forEach(function(block){if(block.querySelector('.geo-inp[data-required="true"]'))addRequiredStar(block.querySelector('.geo-question-title'));});
++    }
++    function headingKey(text){return String(text||'').trim().toLowerCase().replace(/\s+/g,' ');}
+     function kind(card) {
+         if (card.classList.contains('question-card--scale')) return 'rating';
+         if (card.querySelector('textarea')) return 'text';
+@@ -17,6 +46,7 @@
+     }
+     function popupWizard(popup, options) {
+         if (!mobile() || !popup) return;
++        decorateQuestionUI(popup);
+         var form=popup.querySelector('form'), controls=form && form.querySelector('.layer-controls');
+         if (!form || !controls || form.dataset.msWizard) return;
+         var cards=Array.from(form.querySelectorAll('.question-card[data-field-name]'));
+@@ -38,6 +68,9 @@
+         var steps=[cards.slice(0,2),cards.slice(2,3),cards.slice(3,endRating),cards.slice(endRating)];
+         var titles=[tr('About this place','О месте'),tr('What makes it important','Ценности места'),tr('Attachment to this place','Привязанность к месту'),tr('Visit and future','Посещение и развитие')];
+         var progress=document.createElement('div');progress.className='ms-mobile-step-progress';progress.setAttribute('aria-live','polite');
++        var stepTitle=document.createElement('span');stepTitle.className='ms-step-title';
++        var stepCount=document.createElement('span');stepCount.className='ms-step-counter';
++        progress.append(stepTitle,stepCount);
+         var nav=document.createElement('div');nav.className='ms-mobile-step-nav';
+         var back=button(tr('Back','Назад'),'btn btn-outline-primary ms-step-back');
+         var next=button(tr('Next','Далее'),'btn btn-primary ms-step-next');
+@@ -128,8 +161,24 @@
+             cards.forEach(function (c) { c.classList.toggle('ms-step-inactive',steps[index].indexOf(c)===-1); });
+             // Groups are not recreated or reparented; conditional visibility's
+             // hidden attribute and disabled fields remain independent.
+-            groups.forEach(function(g){g.classList.toggle('ms-step-inactive',!steps[index].some(function(c){return g.contains(c);}));});
+-            progress.textContent=titles[index]+' · '+(index+1)+' / '+steps.length;
++            groups.forEach(function(g){
++                var activeCards=steps[index].filter(function(c){return g.contains(c);});
++                g.classList.toggle('ms-step-inactive',!activeCards.length);
++                if(sheet){
++                    var head=g.querySelector('.question-group__head'), title=head&&head.querySelector('.question-group__title');
++                    if(title){
++                        // The wizard heading already names the active block.
++                        // If a group spans two steps, or exactly duplicates the
++                        // heading, keep its wrapper/help but suppress that title.
++                        var total=cards.filter(function(c){return g.contains(c);}).length;
++                        var redundant=activeCards.length>0&&(activeCards.length<total||headingKey(title.textContent)===headingKey(titles[index]));
++                        title.classList.toggle('ms-redundant-heading',redundant);
++                        var description=head.querySelector('.question-group__desc');
++                        head.classList.toggle('ms-redundant-group-head',redundant&&!(description&&description.textContent.trim()));
++                    }
++                }
++            });
++            stepTitle.textContent=titles[index];stepCount.textContent=' · '+(index+1)+' / '+steps.length;
+             back.hidden=index===0;next.hidden=index===steps.length-1;
+             apply.classList.toggle('ms-step-inactive',index!==steps.length-1);
+             if(!sheet) otherControls.forEach(function(b){
+@@ -194,5 +243,5 @@
+             if(input.name!=='question_id'&&input.name!=='csrfmiddlewaretoken')delete properties[input.name];
+         });
+     }
+-    window.RespondentMobileUX={initPointPopup:popupWizard,closePointSheet:closePointSheet,clearPointProperties:clearPointProperties,initFinishReview:finishReview,updateFinishReview:function(section){if(section&&section._msUpdateFinish)section._msUpdateFinish();}};
++    window.RespondentMobileUX={decorateQuestionUI:decorateQuestionUI,initPointPopup:popupWizard,closePointSheet:closePointSheet,clearPointProperties:clearPointProperties,initFinishReview:finishReview,updateFinishReview:function(section){if(section&&section._msUpdateFinish)section._msUpdateFinish();}};
+ })();
+diff --git a/survey/templates/base_survey_template.html b/survey/templates/base_survey_template.html
+index 135c793..307523a 100644
+--- a/survey/templates/base_survey_template.html
++++ b/survey/templates/base_survey_template.html
+@@ -1777,6 +1777,7 @@ effective area as #section-data[data-study-area] (config only, the outline comes
+         restoreGeoAnswers(existingGeoAnswers);
+         refreshGeoQuestionUI();
+ 
++        if (window.RespondentMobileUX && window.RespondentMobileUX.decorateQuestionUI) window.RespondentMobileUX.decorateQuestionUI(dataEl);
+         if (window.RespondentMobileUX) window.RespondentMobileUX.initFinishReview(dataEl);
+ 
+         // 6a. Objects-on-the-map blocks: list ↔ map ↔ popup (layer_objects_block.html)
