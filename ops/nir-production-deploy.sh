@@ -44,6 +44,15 @@ cp -a "$ENVFILE" "$STATE/app.env.before"
 cp -a "$S/app.env.active.sha" "$STATE/app.env.sha.before"
 cd "$SRC"
 if git apply --check "$T/production-pilot-scope.patch"; then git apply "$T/production-pilot-scope.patch"; elif git apply --reverse --check "$T/production-pilot-scope.patch"; then echo 'Backend patch already present.'; else fail 'Backend patch does not match deployed source; no reset performed.'; fi
+# git apply can replace source files using root's restrictive umask above.
+# These six public Python source files contain no deployment secrets. Restore
+# readability for the existing unprivileged Django/Celery service user only
+# here; never broaden modes on app.env, DB dumps, media or private state.
+PUBLIC_SOURCE_FILES=(mapsurvey/settings.py survey/access_control.py survey/middleware.py survey/pilot_scope.py survey/required_state.py survey/views.py)
+chmod a+r -- "${PUBLIC_SOURCE_FILES[@]}"
+for f in "${PUBLIC_SOURCE_FILES[@]}"; do
+  runuser -u mapsurvey-pilot -- test -r "$SRC/$f" || fail "App user cannot read public source: $f"
+done
 app_exec manage.py check
 app_exec "$T/production_survey.py" --expect-version "$VERSION" --name "$NAME"
 # Prepare independent unpublished draft, log only count/UUID; no public answer.
