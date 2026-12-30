@@ -1,0 +1,675 @@
+diff --git a/survey/views.py b/survey/views.py
+--- a/survey/views.py
++++ b/survey/views.py
+@@ -1478,7 +1478,22 @@
+ 	section_title = section.get_translated_title(selected_language)
+ 	section_subheading = section.get_translated_subheading(selected_language)
+ 
++	point_checkpoint_revision = ''
++	point_checkpoint_used = False
++	checkpoint_q = _checkpoint_question(survey, session_survey, section) if not entry else None
++	if checkpoint_q is not None:
++		checkpoint_session = SurveySession.objects.filter(pk=session_id).first()
++		if checkpoint_session is not None:
++			# Use the same answer snapshot as the rendered map. A concurrent
++			# update between row and tag reads yields a nonmatching revision,
++			# never a stale client authorised to overwrite a newer point set.
++			point_checkpoint_revision = _checkpoint_revision(checkpoint_session, checkpoint_q, answers_by_question.get(checkpoint_q.code, []))
++			point_checkpoint_used = bool(_checkpoint_tag(checkpoint_session))
++			if answers_by_question.get(checkpoint_q.code):
++				existing_geo_answers[checkpoint_q.code] = _checkpoint_features(checkpoint_q,answers_by_question[checkpoint_q.code])
+ 	return {
++		'point_checkpoint_revision': point_checkpoint_revision,
++		'point_checkpoint_used': point_checkpoint_used,
+ 		'form': form,
+ 		'subquestions_forms': subquestions_forms,
+ 		'existing_geo_answers': existing_geo_answers,
+@@ -1932,6 +1947,186 @@
+ 				answer.delete()
+ 
+ 
++# Production-only checkpoint for this two-section, point-only research survey.
++# No schema migration: native Answer rows; a private session tag stores the latest
++# mutation receipt. Keep all existing tags, including researcher-pilot.
++_POINT_CP_PREFIX = 'nir-point-checkpoint:'
++
++def _checkpoint_question(survey, session_survey, section):
++    if (not _production_completion_enabled(survey) or survey.pk != session_survey.pk
++            or section.layout != 'map'):
++        return None
++    questions = list(section.questions())
++    if len(questions) != 1 or questions[0].input_type != 'point' or not questions[0].required:
++        return None
++    q = questions[0]
++    children = list(q.subQuestions())
++    if len(children) != 14 or any(not child.required or child.input_type not in ('text', 'text_line', 'choice', 'multichoice', 'rating') for child in children):
++        return None
++    # The alternative writer must never bypass a new conditional rule,
++    # group budget, non-point question, or write-in control.
++    if any(getattr(item, 'visibility_rule', None) for item in [section, q] + children):
++        return None
++    from .groups import groups_for
++    for group in list(groups_for(section)) + list(groups_for(section, q)):
++        if group.visibility_rule or group.budget:
++            return None
++    if any(other_option.other_code(child) is not None for child in children):
++        return None
++    return q
++
++def _checkpoint_tag(session):
++    tags = session.tags if isinstance(session.tags, list) else []
++    return next((t for t in tags if isinstance(t, str) and t.startswith(_POINT_CP_PREFIX)), '')
++
++def _checkpoint_rows(session, q):
++    return list(Answer.objects.filter(survey_session=session, question=q, parent_answer_id__isnull=True).order_by('pk'))
++
++def _checkpoint_revision(session, q, rows=None):
++    import hashlib
++    if rows is None:
++        rows = _checkpoint_rows(session, q)
++    return hashlib.sha256(json.dumps([_checkpoint_tag(session), sorted(a.pk for a in rows if a.geometry is not None)], separators=(',', ':')).encode()).hexdigest()
++
++def _checkpoint_features(q, rows):
++    # Geometry from native double-precision point, not rounded GeoJSON.
++    features=[]
++    for row in rows:
++        fs=geo_answer_features(q, [row])
++        if len(fs)!=1 or row.point is None:
++            raise ValueError('Non-point answer in checkpoint section')
++        fs[0]['geometry']['coordinates']=list(row.point.coords)
++        features.append(fs[0])
++    return features
++
++def _checkpoint_feature_key(q, feature):
++    coords=feature['geometry']['coordinates']
++    props=dict(feature['properties'])
++    multi={child.code for child in q.subQuestions() if child.input_type=='multichoice'}
++    for code in multi:
++        if code in props:
++            props[code]=sorted(props[code])
++    return json.dumps([list(map(float, coords)), props], ensure_ascii=False, sort_keys=True, separators=(',', ':'), allow_nan=False)
++
++def _checkpoint_wire(q, post, allow_empty=False):
++    from .pilot_required import valid_point
++    values=post.getlist(q.code)
++    if allow_empty and values==['']:
++        return []
++    if not valid_point(q, values):
++        raise ValueError('Invalid point snapshot')
++    # Use exactly the upstream pipe-escaped wire protocol; literal text pipes
++    # are represented as unicode escape by the client.
++    return [json.loads(chunk) for chunk in values[0].split('|') if chunk]
++
++def _replace_checkpoint_points(session, section, q, features):
++    """Call under the session row lock and atomic transaction, after validation.
++    Multiset matching preserves stable row IDs and never conflates two equal
++    coordinate/cards: each matching old row can satisfy only one submitted row.
++    """
++    from collections import defaultdict, deque, Counter
++    from django.contrib.gis.geos import Point
++    from .study_area_guard import for_section as make_guard
++    from .required_state import refresh
++    guard=make_guard(section)
++    for f in features:
++        if guard is not None and not guard.accepts(Point(*f['geometry']['coordinates'], srid=4326)):
++            raise ValueError('Point refused by current study area')
++    children={child.code:child for child in q.subQuestions()}
++    old=_checkpoint_rows(session,q)
++    previous=_checkpoint_features(q,old)
++    pools=defaultdict(deque)
++    for row,f in zip(old,previous):
++        pools[_checkpoint_feature_key(q,f)].append(row)
++    retained=set()
++    expected=Counter(_checkpoint_feature_key(q,f) for f in features)
++    for f in features:
++        key=_checkpoint_feature_key(q,f)
++        if pools[key]:
++            retained.add(pools[key].popleft().pk)
++            continue
++        row=Answer.objects.create(survey_session=session,question=q,point=Point(*f['geometry']['coordinates'],srid=4326))
++        retained.add(row.pk)
++        for code,child in children.items():
++            vals=f['properties'][code]
++            attrs={'text':vals[0]} if child.input_type in ('text','text_line') else {'selected_choices':[int(v) for v in vals]}
++            Answer.objects.create(survey_session=session,question=child,parent_answer_id=row,**attrs)
++    obsolete=[a.pk for a in old if a.pk not in retained]
++    if obsolete:
++        Answer.objects.filter(survey_session=session,question=q,pk__in=obsolete).delete()
++    actual=Counter(_checkpoint_feature_key(q,f) for f in _checkpoint_features(q,_checkpoint_rows(session,q)))
++    if actual!=expected:
++        raise ValueError('Point snapshot was not stored exactly')
++    vmap=_session_visibility(session.survey,session.pk)
++    refresh(session,vmap=vmap)
++    # Strictly require complete cards and prior answers; deleting the last card
++    # may make the point parent required-missing, and only that parent.
++    missing=set(session.required_missing or [])
++    if missing and not (not features and missing=={q.code}):
++        raise ValueError('Stored point snapshot or earlier section incomplete')
++    return vmap
++
++def _save_point_checkpoint(request,survey,session,section,q,prior):
++    import hashlib
++    from django.db import transaction
++    from .required_state import missing_required
++    posted_scope=request.POST.get('_ms_draft_scope')
++    revision=request.POST.get('_ms_point_revision','')
++    op=request.POST.get('_ms_point_operation','')
++    action=request.POST.get('_ms_point_checkpoint')
++    def failure(reason,status):
++        response=JsonResponse({'saved':False,'reason':reason},status=status)
++        response['Cache-Control']='no-store'
++        return response
++    if q is None or not posted_scope or posted_scope != request.session.get('respondent_draft_scope'):
++        return failure('session',409)
++    if action not in ('save','delete') or not re.fullmatch(r'[0-9a-f]{32}',op) or not re.fullmatch(r'[0-9a-f]{64}',revision):
++        return failure('invalid',400)
++    try:
++        features=_checkpoint_wire(q,request.POST,allow_empty=action=='delete')
++        if not features and action!='delete':
++            return failure('invalid',400)
++        # Bind operation to the exact sent contents. A duplicate request ID
++        # with a different payload is NOT a successful replay.
++        canonical=json.dumps([action,features],ensure_ascii=False,sort_keys=True,separators=(',', ':'),allow_nan=False)
++        receipt=_POINT_CP_PREFIX+op+':'+hashlib.sha256(canonical.encode()).hexdigest()
++    except (ValueError,TypeError,KeyError,OverflowError):
++        return failure('invalid',400)
++    def accepted(locked):
++        response=JsonResponse({'saved':True,'revision':_checkpoint_revision(locked,q),'count':len(features),'operation':op})
++        response['Cache-Control']='no-store'
++        return response
++    try:
++        with transaction.atomic():
++            locked=SurveySession.objects.select_for_update().get(pk=session.pk)
++            if locked.end_datetime is not None or locked.is_deleted or locked.survey_id!=survey.pk:
++                return failure('session',409)
++            current_tag=_checkpoint_tag(locked)
++            if current_tag==receipt:
++                # Acknowledgement was lost. Confirm only if the stored rows
++                # still match the exact same request, without rewriting.
++                from collections import Counter
++                now=Counter(_checkpoint_feature_key(q,f) for f in _checkpoint_features(q,_checkpoint_rows(locked,q)))
++                wanted=Counter(_checkpoint_feature_key(q,f) for f in features)
++                if now==wanted:
++                    return accepted(locked)
++                return failure('conflict',409)
++            if _checkpoint_revision(locked,q)!=revision:
++                return failure('conflict',409)
++            missing=set(missing_required(locked))
++            if any(child.code in missing for earlier in prior for child in earlier.questions()):
++                return failure('earlier',409)
++            _replace_checkpoint_points(locked,section,q,features)
++            tags=locked.tags if isinstance(locked.tags,list) else []
++            locked.tags=[t for t in tags if not (isinstance(t,str) and t.startswith(_POINT_CP_PREFIX))]+[receipt]
++            SurveySession.objects.filter(pk=locked.pk).update(tags=locked.tags)
++            locked.touch()
++            return accepted(locked)
++    except ValueError:
++        # Atomic context has rolled back; previous confirmed points are intact.
++        return failure('invalid',400)
++
++
+ def _navigation_after_submit(section, vmap_final, nav_direction):
+ 	# Navigation walks the visible chain under the just-saved answers.
+ 	chain = vmap_final.visible_sections
+@@ -1996,9 +2191,14 @@
+ 	# first-visit path. Trusting it blindly made the section lookup below raise
+ 	# an unhandled DoesNotExist — a 500 on a respondent URL.
+ 	production_completion = _production_completion_enabled(survey)
++	checkpoint_request = request.method == 'POST' and '_ms_point_checkpoint' in request.POST
++	if checkpoint_request and not production_completion:
++		return HttpResponse(status=404)
+ 	if production_completion:
+ 		completed = _production_completed_candidate(request, survey)
+ 		if completed:
++			if checkpoint_request:
++				return JsonResponse({'saved': False, 'reason': 'session'}, status=409)
+ 			receipt = request.session.get('respondent_completion_receipt') or {}
+ 			scope = receipt.get('scope') if isinstance(receipt, dict) else None
+ 			scope = scope or request.session.get('respondent_draft_scope')
+@@ -2060,6 +2260,9 @@
+ 	# optional-point versions stay archived with their original questionnaire.
+ 	strict_pilot = _resume_enabled(survey) and Question.objects.filter(
+ 		survey_section__survey_header=session_survey, input_type='point', required=True).exists()
++	checkpoint_q = _checkpoint_question(survey, session_survey, section) if strict_pilot else None
++	if checkpoint_request:
++		return _save_point_checkpoint(request, survey, survey_session, section, checkpoint_q, list(vmap.visible_sections[:section_current-1]))
+ 	if strict_pilot:
+ 		from .pilot_required import invalid_section_codes
+ 		from .required_state import missing_required
+@@ -2103,7 +2306,21 @@
+ 					return _completed_pilot_redirect(request, survey, survey_session, section_name)
+ 				if survey_session.is_deleted:
+ 					return HttpResponse('Сессия опроса недоступна. Ответы не изменены.', status=409)
+-				vmap_final = save_section_answers(request.POST, survey_session, session_survey, section)
++				if section.layout == 'map' and checkpoint_q is None and _checkpoint_tag(survey_session):
++					return HttpResponse('Структура опроса изменилась. Сохранённые ответы не изменены.', status=409)
++				if checkpoint_q is not None:
++					posted_revision=request.POST.get('_ms_point_revision')
++					if (posted_revision or _checkpoint_tag(survey_session)) and posted_revision != _checkpoint_revision(survey_session,checkpoint_q):
++						return HttpResponse('Данные карты изменились. Откройте опрос заново: сохранённые места не изменены.',status=409)
++				if checkpoint_q is not None and _checkpoint_tag(survey_session):
++					try:
++						features=_checkpoint_wire(checkpoint_q,request.POST)
++						vmap_final=_replace_checkpoint_points(survey_session,section,checkpoint_q,features)
++					except ValueError:
++						transaction.set_rollback(True)
++						return HttpResponse('Карточки не сохранены. Проверьте ответы и попробуйте ещё раз.',status=400)
++				else:
++					vmap_final = save_section_answers(request.POST, survey_session, session_survey, section)
+ 				navigation = _navigation_after_submit(section, vmap_final, nav_direction)
+ 				finishing = navigation[-1] is None and nav_direction != 'back'
+ 				# Save-section refreshed the actual stored required state, not just
+@@ -2906,7 +3123,7 @@
+ 			from .required_state import missing_required
+ 			with transaction.atomic():
+ 				active = SurveySession.objects.select_for_update().get(pk=active.pk)
+-				if active.is_deleted or missing_required(active) or not Answer.objects.filter(survey_session=active).exists():
++				if active.is_deleted or _checkpoint_tag(active) or missing_required(active) or not Answer.objects.filter(survey_session=active).exists():
+ 					# Avoid a stale '__completed__' marker redirect loop.
+ 					request.session.pop('respondent_resume_step', None)
+ 					return redirect('survey', survey_slug=str(survey.uuid))
+diff --git a/survey/templates/partials/survey_section_partial.html b/survey/templates/partials/survey_section_partial.html
+--- a/survey/templates/partials/survey_section_partial.html
++++ b/survey/templates/partials/survey_section_partial.html
+@@ -20,6 +20,7 @@
+      {% if paper_review %}data-paper-doubtful="{{ paper_doubtful|join:',' }}" data-paper-blank="{{ paper_blank|join:',' }}" data-paper-note="{% trans 'Check this against the photo' %}" data-paper-check-action="{% trans 'Mark as checked' %}" data-paper-checked-label="{% trans 'Checked' %}"{% endif %}
+      data-section-name="{{ section.name|escapejs }}"
+      {% if respondent_resume_enabled and not entry and not preview %}data-draft-scope="{{ request.session.respondent_draft_scope|default:'' }}" data-draft-step="{{ section.pk }}"{% endif %}
++     {% if point_checkpoint_revision and not entry and not preview %}data-point-checkpoint-revision="{{ point_checkpoint_revision }}" data-point-checkpoint-used="{% if point_checkpoint_used %}1{% else %}0{% endif %}"{% endif %}
+      data-section-current="{{ section_current }}"
+      data-section-total="{{ section_total }}"
+      data-visibility-rules="{{ visibility_rules_json|default:'{}' }}"
+@@ -84,6 +85,7 @@
+                   {% if preview %}hx-disable="true"{% endif %}>
+                 {% csrf_token %}
+                 {% if respondent_resume_enabled and not entry and not preview %}<input type="hidden" name="_ms_draft_scope" value="{{ request.session.respondent_draft_scope|default:'' }}">{% endif %}
++                {% if point_checkpoint_revision and not entry and not preview %}<input type="hidden" name="_ms_point_revision" value="{{ point_checkpoint_revision }}">{% endif %}
+                 {% for hidden in form.hidden_fields %}{{ hidden }}{% endfor %}
+                 {% if paper_page_mode %}{# the review of a photographed page (change paper-photo-entry): the questions printed on it, section by section, one form #}
+                     {% if paper_no_questions and not paper_map_mode %}<p class="text-muted">{% trans "Nothing to type on this page — it holds the map and its marks. Press Next." %}</p>{% endif %}
+diff --git a/survey/templates/base_survey_template.html b/survey/templates/base_survey_template.html
+--- a/survey/templates/base_survey_template.html
++++ b/survey/templates/base_survey_template.html
+@@ -1153,6 +1153,160 @@
+         hideDrawbar();
+     });
+ 
++    // Production point-only checkpoint: never send data on typing/closing.
++    // The map's saved record and the in-progress popup are separate snapshots.
++    var pointCheckpointBusy = null, pointCheckpointConflict = false;
++    function pointCheckpointData() {
++        var d=document.getElementById('section-data');
++        return d && d.dataset.pointCheckpointRevision ? d : null;
++    }
++    function clonePointFeature(f) {
++        return f ? JSON.parse(JSON.stringify({type:'Feature',geometry:f.geometry,properties:f.properties})) : null;
++    }
++    function checkpointLayerFeature(layer) {
++        // Leaflet 1.7/1.9 differences in toGeoJSON(precision) can round a
++        // restored marker. Read the actual double coordinates directly.
++        var ll=layer.getLatLng();
++        return clonePointFeature({type:'Feature',geometry:{type:'Point',coordinates:[ll.lng,ll.lat]},properties:layer.feature.properties});
++    }
++    function pointCheckpointKey(f) {
++        if(!f)return '';
++        var props=f.properties||{}, sorted={};
++        Object.keys(props).sort().forEach(function(k){sorted[k]=Array.isArray(props[k])?props[k].slice().sort():props[k];});
++        return JSON.stringify([f.geometry && f.geometry.type,f.geometry && f.geometry.coordinates,sorted]);
++    }
++    function checkpointRows(exclude, replacement) {
++        var arr=[];
++        editableLayers.eachLayer(function(layer){
++            // Preserve a previously accepted version until its explicit edit is
++            // confirmed. No new or auto-closed popup enters the server snapshot.
++            var f=layer===exclude?replacement:layer._msCheckpointSaved;
++            if(f)arr.push(clonePointFeature(f));
++        });
++        return arr;
++    }
++    function checkpointWire(features) {
++        return features.map(function(f){return JSON.stringify(f).replace(/\|/g,'\\u007c')+'|';}).join('');
++    }
++    function pointCheckpointMessage(message, popup) {
++        if(popup){
++            var n=popup.querySelector('.ms-checkpoint-popup-status');
++            if(!n){
++                n=document.createElement('p');n.className='ms-checkpoint-popup-status';n.setAttribute('role','status');
++                n.style.cssText='margin:5px 0;font-size:12px;line-height:1.35;color:#333;';
++                var host=popup.querySelector('.ms-sheet-footer')||popup.querySelector('form');
++                if(host)host.insertBefore(n,host.firstChild);
++            }
++            n.hidden=!message;n.textContent=message;
++        }
++        var status=document.getElementById('respondent-draft-status');
++        if(status)status.textContent=message;
++    }
++    window._msCheckpointInfo=function(){
++        var d=pointCheckpointData();
++        if(!d)return null;
++        return {revision:d.dataset.pointCheckpointRevision,count:checkpointRows().length,used:d.dataset.pointCheckpointUsed==='1',pending:!!pointCheckpointBusy,conflict:pointCheckpointConflict};
++    };
++    function checkpointOperation() {
++        if(!window.crypto||!window.crypto.getRandomValues)return null;
++        return Array.from(window.crypto.getRandomValues(new Uint8Array(16))).map(function(n){return ('0'+n.toString(16)).slice(-2);}).join('');
++    }
++    function checkpointLock(popup,on) {
++        if(!popup)return;
++        if(on){
++            popup.setAttribute('aria-busy','true');
++            popup._msCheckpointDisabled=Array.from(popup.querySelectorAll('button,input,textarea,select')).filter(function(b){return !b.disabled;});
++            popup._msCheckpointDisabled.forEach(function(b){b.disabled=true;});
++        }else{
++            popup.removeAttribute('aria-busy');
++            (popup._msCheckpointDisabled||[]).forEach(function(b){b.disabled=false;});
++            delete popup._msCheckpointDisabled;
++        }
++    }
++    function pointCheckpointSend(action,layer,replacement,popup,onAccepted) {
++        var d=pointCheckpointData();
++        if(!d)return false;
++        if(pointCheckpointBusy){pointCheckpointMessage('Подождите подтверждения сохранения предыдущего места.',popup);return true;}
++        if(pointCheckpointConflict){pointCheckpointMessage('Ответы изменились в другой вкладке. Черновик сохранён отдельно; откройте опрос заново, чтобы увидеть данные сервера.',popup);return true;}
++        var form=document.getElementById('section_question_form');
++        var csrf=form&&form.querySelector('[name="csrfmiddlewaretoken"]'), scope=form&&form.querySelector('[name="_ms_draft_scope"]');
++        var q=layer.feature.properties.question_id, revision=d.dataset.pointCheckpointRevision;
++        var features=checkpointRows(layer,replacement), wire=checkpointWire(features);
++        // Keep retry identity when the previous ACK was lost. A changed
++        // payload receives a different operation ID and cannot replay falsely.
++        var attempt=layer._msCheckpointAttempt;
++        if(!attempt||attempt.revision!==revision||attempt.wire!==wire||attempt.action!==action){
++            attempt={revision:revision,wire:wire,action:action,operation:checkpointOperation()};
++            layer._msCheckpointAttempt=attempt;
++        }
++        if(!attempt.operation||!csrf||!scope){
++            if(window.RespondentResume)window.RespondentResume.changed();
++            pointCheckpointMessage('Не удалось отправить место. Опрос не завершён; откройте страницу заново и проверьте черновик.',popup);return true;
++        }
++        if(window.RespondentResume)window.RespondentResume.changed();
++        var xhr=new XMLHttpRequest();
++        pointCheckpointBusy={xhr:xhr,d:d};
++        checkpointLock(popup,true);
++        pointCheckpointMessage(action==='delete'?'Удаляем место…':'Сохраняем место на сервере…',popup);
++        function done(ok,conflict,receipt){
++            if(!pointCheckpointBusy||pointCheckpointBusy.xhr!==xhr)return;
++            pointCheckpointBusy=null;checkpointLock(popup,false);
++            if(pointCheckpointData()!==d)return;
++            if(ok){
++                d.dataset.pointCheckpointRevision=receipt.revision;
++                d.dataset.pointCheckpointUsed='1';
++                var revisionInput=form.querySelector('[name="_ms_point_revision"]');
++                if(revisionInput)revisionInput.value=receipt.revision;
++                layer._msCheckpointSaved=clonePointFeature(replacement);
++                delete layer._msCheckpointAttempt;
++                onAccepted();
++                if(window.RespondentResume)window.RespondentResume.changed();
++                pointCheckpointMessage('Сохранено мест на сервере: '+receipt.count+'. Опрос ещё не завершён.',null);
++            }else{
++                if(conflict)pointCheckpointConflict=true;
++                if(window.RespondentResume){window.RespondentResume.changed();}
++                var local=window.RespondentResume&&window.RespondentResume.localSaved&&window.RespondentResume.localSaved();
++                pointCheckpointMessage(conflict?'Ответы изменились в другой вкладке. Неотправленный черновик не заменит данные сервера; откройте опрос заново.':
++                    (action==='delete'?'Удаление не подтверждено сервером. Место остаётся сохранённым. Попробуйте снова.':
++                    'Сохранение на сервере не подтверждено.'+(local?' Черновик сохранён в этом браузере.':' Черновик не сохранён на устройстве.')+' Нажмите «Сохранить место» ещё раз.'),popup);
++            }
++        }
++        xhr.onload=function(){
++            var out={};try{out=JSON.parse(xhr.responseText);}catch(e){}
++            var ok=xhr.status===200&&out.saved===true&&out.operation===attempt.operation&&typeof out.revision==='string'&&/^[0-9a-f]{64}$/.test(out.revision)&&out.count===features.length;
++            done(ok,xhr.status===409,out);
++        };
++        xhr.onerror=xhr.ontimeout=xhr.onabort=function(){done(false,false,{});};
++        try{
++            xhr.open('POST',form.getAttribute('hx-post'),true);
++            xhr.timeout=15000;
++            xhr.setRequestHeader('Content-Type','application/x-www-form-urlencoded;charset=UTF-8');
++            var fields={csrfmiddlewaretoken:csrf.value,_ms_draft_scope:scope.value,_ms_point_revision:revision,_ms_point_operation:attempt.operation,_ms_point_checkpoint:action};
++            fields[q]=wire;
++            xhr.send(Object.keys(fields).map(function(k){return encodeURIComponent(k)+'='+encodeURIComponent(fields[k]);}).join('&'));
++        }catch(e){done(false,false,{});}
++        return true;
++    }
++    function showCheckpointConsent(popup) {
++        if(!pointCheckpointData()||popup.querySelector('.ms-checkpoint-consent'))return;
++        var n=document.createElement('p');n.className='ms-checkpoint-consent';
++        n.textContent='Нажимая «Сохранить место», вы отправляете его ответы для исследования, даже если позже не завершите опрос.';
++        n.style.cssText='margin:5px 0;font-size:11px;line-height:1.35;color:#555;';
++        var host=popup.querySelector('.ms-sheet-footer')||popup.querySelector('form');
++        if(host)host.insertBefore(n,host.firstChild);
++        var apply=popup.querySelector('.layer-apply');
++        function update(){n.hidden=!!(apply&&apply.classList.contains('ms-step-inactive'));}
++        update();popup.addEventListener('ms:popup-content-changed',update);
++    }
++    function checkpointDraftOpen() {
++        var unsaved=false;
++        editableLayers.eachLayer(function(layer){
++            if(!layer._msCheckpointSaved||pointCheckpointKey(checkpointLayerFeature(layer))!==pointCheckpointKey(layer._msCheckpointSaved))unsaved=true;
++        });
++        return unsaved;
++    }
++
++
+     function onPopupOpen(){
+         var tempLayer = this;
+         var $popup = $(tempLayer.getPopup().getElement());
+@@ -1191,10 +1345,19 @@
+         tempLayer.editing.disable();
+ 
+         $popup.find("button.layer-delete").click(function(){
+-            editableLayers.removeLayer(tempLayer);
+-            toggleInfo(true);
+-            currentQ = null;
+-            refreshGeoQuestionUI();
++            var remove=function(){
++                editableLayers.removeLayer(tempLayer);
++                toggleInfo(true);
++                currentQ = null;
++                refreshGeoQuestionUI();
++            };
++            // Deleting an unsent local draft has no server side effect. A
++            // confirmed place is removed only after server acknowledgement.
++            // If a save ACK was lost, retry the delete through the server.
++            if(pointCheckpointData()&&(tempLayer._msCheckpointSaved||tempLayer._msCheckpointAttempt)){
++                if(pointCheckpointSend('delete',tempLayer,null,$popup[0],remove))return;
++            }
++            remove();
+         })
+ 
+         $popup.find("button.layer-edit").click(function(){
+@@ -1248,15 +1411,20 @@
+                 tempLayer.feature.properties[prop] = grouped_by_name_result[prop].map(function(arg) { return arg.value});
+             }
+             _pruneHiddenProperties(tempLayer.feature.properties, document.getElementById(tempLayer._formId));
+-            tempLayer._pilotPointNew = false;
+-            tempLayer.closePopup();
+-            toggleInfo(true);
+-            currentQ = null;
+-            refreshGeoQuestionUI();
++            var finish=function(){
++                tempLayer._pilotPointNew = false;
++                tempLayer.closePopup();
++                toggleInfo(true);
++                currentQ = null;
++                refreshGeoQuestionUI();
++            };
++            if(pointCheckpointSend('save',tempLayer,checkpointLayerFeature(tempLayer),$popup[0],finish))return;
++            finish();
+         })
+         if (tempLayer instanceof L.Marker && window.RespondentMobileUX) {
+             window.RespondentMobileUX.initPointPopup($popup[0], {newPoint: !!tempLayer._pilotPointNew});
+         }
++        showCheckpointConsent($popup[0]);
+     }
+ 
+     function onPopupClose(){
+@@ -1284,7 +1452,7 @@
+     }
+ 
+     // --- Restore geo answers from server data ---
+-    function restoreGeoAnswers(existingGeoAnswers) {
++    function restoreGeoAnswers(existingGeoAnswers, fromLocalDraft) {
+         for (var questionCode in existingGeoAnswers) {
+             var features = existingGeoAnswers[questionCode];
+             var attrs = _getDrawButtonAttrs(questionCode);
+@@ -1318,6 +1486,9 @@
+                     var feature = layer.feature = layer.feature || {};
+                     feature.type = "Feature";
+                     feature.properties = geoFeature.properties;
++                    if(pointCheckpointData()){
++                        layer._msCheckpointSaved=clonePointFeature(fromLocalDraft?geoFeature._msCheckpointSaved:geoFeature);
++                    }
+ 
+                     var formId = 'subquestion_form_' + L.Util.stamp(layer);
+                     layer._formId = formId;
+@@ -1340,7 +1511,7 @@
+     window._resumeGeoGet = function () {
+         var grouped = {};
+         editableLayers.eachLayer(function(layer) {
+-            var feature = layer.toGeoJSON(), q = layer.feature.properties.question_id;
++            var feature = pointCheckpointData()?checkpointLayerFeature(layer):layer.toGeoJSON(), q = layer.feature.properties.question_id;
+             if (!q) return;
+             // Only ordinary controls from the question schema may persist.
+             // Exclude hidden values, upload handles, passwords and CSRF tokens.
+@@ -1363,6 +1534,7 @@
+                 });
+             }
+             feature.properties=properties;
++            if(pointCheckpointData()&&layer._msCheckpointSaved)feature._msCheckpointSaved=clonePointFeature(layer._msCheckpointSaved);
+             if (!grouped[q]) grouped[q]=[];
+             grouped[q].push(feature);
+         });
+@@ -1370,7 +1542,7 @@
+     };
+     window._resumeGeoRestore = function (grouped) {
+         editableLayers.clearLayers();
+-        restoreGeoAnswers(grouped);
++        restoreGeoAnswers(grouped,true);
+     };
+ 
+     // --- Event tracking ---
+@@ -1434,6 +1606,15 @@
+         if (!form || form.id !== 'section_question_form') return;
+ 
+         var isBack = evt.detail.parameters['nav_direction'] === 'back';
++        var cpData=pointCheckpointData();
++        if(cpData){
++            if(pointCheckpointBusy||pointCheckpointConflict||checkpointDraftOpen()){
++                evt.preventDefault();evt.detail.cancel=true;
++                pointCheckpointMessage(pointCheckpointConflict?'Ответы изменились в другой вкладке. Откройте опрос заново.':pointCheckpointBusy?'Подождите подтверждения сохранения места.':'Сохраните или удалите незавершённое место перед завершением опроса.',null);
++                return;
++            }
++            evt.detail.parameters['_ms_point_revision']=cpData.dataset.pointCheckpointRevision;
++        }
+         // Operator entry form (change operator-entry): minimums meant for
+         // respondents never block an operator — a blank on paper is a blank.
+         var softEntry = !!document.querySelector('#section-data[data-entry-session]');
+@@ -1445,7 +1626,9 @@
+         // (modifying DOM alone is too late — HTMX already collected form values)
+         editableLayers.eachLayer(function(layer){
+             var qid = layer.feature.properties.question_id;
+-            var geoJson = JSON.stringify(layer.toGeoJSON());
++            var sent=cpData?layer._msCheckpointSaved:layer.toGeoJSON();
++            if(!sent)return;
++            var geoJson = JSON.stringify(sent);
+             if(document.body.hasAttribute('data-pilot-ui')) geoJson=geoJson.replace(/\|/g, '\\u007c');
+             geoJson += "|";
+             // htmx 1.9 collects a repeated control name as an array; `+=` on an
+@@ -1763,6 +1946,7 @@
+         }
+ 
+         // 1. Clear map state from previous section
++        pointCheckpointConflict=false;
+         if (spray.active) { endPaintMode(false); }
+         editableLayers.clearLayers();
+         if (currentDrawFeature) { currentDrawFeature.disable(); currentDrawFeature = null; }
+diff --git a/survey/assets/js/respondent_resume.js b/survey/assets/js/respondent_resume.js
+--- a/survey/assets/js/respondent_resume.js
++++ b/survey/assets/js/respondent_resume.js
+@@ -23,6 +23,11 @@
+             if (notice) heading.insertBefore(purpose,notice); else heading.appendChild(purpose);
+         }
+         if (c.layout === 'map') {
++            if(document.querySelector('#section-data[data-point-checkpoint-revision]')&&!heading.querySelector('[data-ms-point-consent]')){
++                var consent=document.createElement('p');consent.dataset.msPointConsent='1';
++                consent.textContent='Каждое место, которое вы сохранили, передаётся для исследования, даже если вы не завершите весь опрос.';
++                heading.appendChild(consent);
++            }
+             // Keep the original question, study-area legend and other copy.
+             // Replace only the exact existing introductory count sentence.
+             var walker=document.createTreeWalker(heading,NodeFilter.SHOW_TEXT);
+@@ -35,7 +40,11 @@
+         }
+     }
+     function acceptedSectionText() { return 'Предыдущий раздел сохранён на сервере. Опрос ещё не завершён.'; }
+-    function draftText() { return 'Черновик сохранён на этом устройстве, в этом браузере (до 7 дней). Опрос ещё не завершён.'; }
++    function draftText() {
++        var cp=window._msCheckpointInfo&&window._msCheckpointInfo();
++        if(cp)return 'Сохранено мест на сервере: '+cp.count+'. Неотправленные изменения — черновик в этом браузере (до 7 дней).';
++        return 'Черновик сохранён на этом устройстве, в этом браузере (до 7 дней). Опрос ещё не завершён.';
++    }
+     function unavailableText() { return 'Не удалось сохранить черновик на устройстве. Не закрывайте страницу до отправки ответов.'; }
+     function failedText(c) {
+         return c.localSaved ? 'Отправка не подтверждена сервером. Черновик сохранён в этом браузере; попробуйте снова.' : 'Отправка не подтверждена сервером. Черновик не сохранён на устройстве; не закрывайте страницу и попробуйте снова.';
+@@ -84,10 +93,12 @@
+         });
+         var geo=null;
+         if (window._resumeGeoGet) { try { geo=window._resumeGeoGet(); } catch (_) {} }
+-        return {expires:Date.now()+ttl,values:values,geo:geo};
++        var cp=window._msCheckpointInfo&&window._msCheckpointInfo();
++        return {expires:Date.now()+ttl,values:values,geo:geo,pointRevision:cp?cp.revision:null};
+     }
+     function persist() {
+         if (restoring || !active || !active.form.isConnected) return;
++        if (active.preserveStale){active.localSaved=false;status('Локальный черновик предыдущей версии сохранён отдельно; новые изменения не сохраняются на устройстве.');return;}
+         var d=snapshot(active), raw=JSON.stringify(d);
+         active.localSaved=false;
+         // Keep only small local draft data. No arbitrary binary upload data.
+@@ -145,7 +156,8 @@
+             c.form.appendChild(label);
+         }
+         if (c.pilot) {
+-            label.textContent=c.layout==='map' ? 'Черновик хранится в этом браузере до 7 дней. Чтобы отправить ответы, завершите опрос.' : 'Черновик хранится в этом браузере до 7 дней. Нажатие «Далее» сохраняет раздел на сервере.';
++            var cp=window._msCheckpointInfo&&window._msCheckpointInfo();
++            label.textContent=c.layout==='map' ? (cp?'Сохранено мест на сервере: '+cp.count+'. Завершите опрос, когда отметите все места.':'Черновик хранится в этом браузере до 7 дней. Чтобы отправить ответы, завершите опрос.') : 'Черновик хранится в этом браузере до 7 дней. Нажатие «Далее» сохраняет раздел на сервере.';
+             if (previousAccepted && previousAccepted.scope===c.scope && previousAccepted.step!==c.step) label.textContent=acceptedSectionText();
+             previousAccepted=null;
+         } else label.textContent='Черновик сохраняется в этом браузере до 7 дней.';
+@@ -157,7 +169,29 @@
+                 history.replaceState(history.state,'',next.pathname+next.search);
+         } catch (_) {}
+         var d=read(c.key);
+-        if(d && d.expires>=Date.now()) { restoring=true; try {restore(c,d);} finally {restoring=false;} pending=true;c.localSaved=true;status(c.pilot ? 'Черновик восстановлен из этого браузера. Опрос ещё не завершён.' : 'Черновик восстановлен.'); }
++        if(d && d.expires>=Date.now()) {
++            var cp=window._msCheckpointInfo&&window._msCheckpointInfo();
++            if(cp&&d.pointRevision!==cp.revision&&!(d.pointRevision==null&&!cp.used&&cp.count===0)){
++                // Revision mismatch includes legacy drafts without a revision.
++                // Keep a private local copy and never restore stale points on
++                // top of a newer server snapshot. Expose a read-only download
++                // only in this exceptional recovery case, then use fresh map.
++                var backupKey=c.key+'.conflict.'+Date.now(), copied=false;
++                try { localStorage.setItem(backupKey,JSON.stringify(d));copied=true; } catch (_) {}
++                if(copied)remove(c.key); else c.preserveStale=true;
++                status('На сервере сохранена другая версия. Локальный черновик оставлен отдельно; данные сервера не изменены.');
++                var recovery=document.createElement('button');recovery.type='button';recovery.className='btn btn-link btn-sm';recovery.textContent='Сохранить копию неотправленного черновика';
++                recovery.addEventListener('click',function(){
++                    var blob=new Blob([JSON.stringify(d.geo||{},null,2)],{type:'application/json'});
++                    var url=URL.createObjectURL(blob),a=document.createElement('a');a.href=url;a.download='geo-survey-local-draft.json';a.click();setTimeout(function(){URL.revokeObjectURL(url);},1000);
++                });
++                label.insertAdjacentElement('afterend',recovery);
++            }else{
++                restoring=true;try{restore(c,d);}finally{restoring=false;}
++                pending=true;c.localSaved=true;
++                status(c.pilot?(cp?draftText():'Черновик восстановлен из этого браузера. Опрос ещё не завершён.'):'Черновик восстановлен.');
++            }
++        }
+     }
+     function changed(e) {
+         if(active && (active.form.contains(e.target) || e.target.closest('.leaflet-popup form')) && e.target.name!=='csrfmiddlewaretoken') persist();
+@@ -194,7 +228,7 @@
+         } else if(!c.pilot) status('Ответы еще не отправлены. Черновик сохранен в этом браузере; попробуйте снова.');
+         else if(active===c) status(failedText(c));
+     });
+-    window.RespondentResume={init:init,changed:function(){if(active) persist();}};
++    window.RespondentResume={init:init,changed:function(){if(active) persist();},localSaved:function(){return !!(active&&active.localSaved);}};
+     document.addEventListener('DOMContentLoaded',function(){setTimeout(init,0);});
+     document.addEventListener('htmx:afterSettle',function(){setTimeout(init,0);});
+ })();
