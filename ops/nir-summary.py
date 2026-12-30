@@ -13,7 +13,7 @@ from survey import export as ex
 uid=os.environ.get('MAPSURVEY_PRODUCTION_SURVEY_UUID','')
 assert uid=='1832cec5-29dd-4af8-8b6c-9b4e5c132765'
 boundary=Path('survey/assets/data/respondent_research_boundary.geojson').read_bytes()
-assert hashlib.sha256(boundary).hexdigest()=='5cc919d469f46f10a7e5e51251eb56726650cb2f870904ebf1e6f44b559b8deb'
+assert hashlib.sha256(boundary).hexdigest()=='136f93c52f57bfb7d259577259cdf50237d323b82e516ea093bebf09e12e8f69'
 data=json.loads(boundary);geom=GEOSGeometry(json.dumps(data['features'][0]['geometry']),srid=4326);assert geom.valid
 with transaction.atomic():
     with connection.cursor() as cur:cur.execute('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY')
