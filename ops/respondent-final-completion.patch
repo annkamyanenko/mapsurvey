@@ -1,0 +1,312 @@
+--- a/survey/views.py
++++ b/survey/views.py
+@@ -1085,6 +1085,61 @@
+ 	return None
+ 
+ 
++def _production_completion_enabled(survey):
++	from .pilot_scope import production_enabled
++	return production_enabled(survey)
++
++
++def _same_survey_session(candidate, survey):
++	return bool(candidate and not candidate.is_deleted and (
++		candidate.survey_id == survey.id or candidate.survey.canonical_survey_id == survey.id
++	))
++
++
++def _production_completed_candidate(request, survey):
++	"""Resolve only this browser's committed completion, never a URL/session ID from POST."""
++	active_id = request.session.get('survey_session_id')
++	receipt = request.session.get('respondent_completion_receipt')
++	receipt = receipt if isinstance(receipt, dict) and receipt.get('survey') == str(survey.uuid) else {}
++	pk = active_id or receipt.get('session')
++	if not pk:
++		return None
++	candidate = SurveySession.objects.select_related('survey').filter(pk=pk, end_datetime__isnull=False).first()
++	return candidate if _same_survey_session(candidate, survey) else None
++
++
++def _remember_completed_pilot(request, survey, session, *, seen=False):
++	"""Retain the completion receipt through a lost response and thanks-page reload."""
++	previous = request.session.get('respondent_completion_receipt')
++	if not isinstance(previous, dict) or previous.get('survey') != str(survey.uuid) or previous.get('session') != session.pk:
++		previous = {}
++	scope = previous.get('scope')
++	if request.session.get('respondent_draft_session') == session.pk:
++		scope = scope or request.session.get('respondent_draft_scope')
++	request.session['respondent_completion_receipt'] = {
++		'survey': str(survey.uuid), 'session': session.pk, 'scope': scope,
++		'seen': bool(seen or previous.get('seen')),
++	}
++	if request.session.get('survey_session_id') == session.pk:
++		request.session['respondent_resume_step'] = '__completed__'
++	return scope
++
++
++def _completed_pilot_redirect(request, survey, session, section_name=None):
++	_remember_completed_pilot(request, survey, session)
++	url = completion_url(survey, framed=framed_request(request))
++	if request.headers.get('HX-Request') == 'true':
++		response = HttpResponse()
++		response['HX-Redirect'] = url
++	else:
++		response = HttpResponseRedirect(url)
++	if request.method == 'POST' and section_name:
++		section = SurveySection.objects.filter(survey_header=session.survey, name=section_name).first()
++		if section is not None:
++			response['X-Mapsurvey-Draft-Saved'] = str(section.pk)
++	return response
++
++
+ def _remember_step(request, survey_session, section, survey):
+ 	if not _resume_enabled(survey):
+ 		return
+@@ -1135,6 +1190,14 @@
+ 	access_response = check_survey_access(request, survey)
+ 	if access_response is not None:
+ 		return access_response
++	if _production_completion_enabled(survey):
++		completed = _production_completed_candidate(request, survey)
++		if completed:
++			_remember_completed_pilot(request, survey, completed)
++			receipt = request.session['respondent_completion_receipt']
++			if not receipt['seen']:
++				return redirect('survey_thanks', survey_slug=str(survey.uuid))
++		request.session.pop('respondent_completion_receipt', None)
+ 	candidate = _resume_candidate(request, survey)
+ 	if candidate:
+ 		vmap = _session_visibility(candidate.survey, candidate.pk)
+@@ -1151,7 +1214,7 @@
+ 			_remember_step(request, candidate, section, survey)
+ 			return redirect('section', survey_slug=str(survey.uuid), section_name=section.name)
+ 	# Only reset an invalid, deleted, finished, or different-survey session.
+-	for key in ('survey_session_id', 'survey_language', 'utm_params', 'respondent_draft_session', 'respondent_draft_scope', 'respondent_resume_step'):
++	for key in ('survey_session_id', 'survey_language', 'utm_params', 'respondent_draft_session', 'respondent_draft_scope', 'respondent_resume_step', 'respondent_scope_required_session'):
+ 		request.session.pop(key, None)
+ 	store_utm_in_session(request)
+ 
+@@ -1869,6 +1932,30 @@
+ 				answer.delete()
+ 
+ 
++def _navigation_after_submit(section, vmap_final, nav_direction):
++	# Navigation walks the visible chain under the just-saved answers.
++	chain = vmap_final.visible_sections
++	chain_ids = [s.id for s in chain]
++	if section.id in chain_ids:
++		pos = chain_ids.index(section.id)
++	else:
++		# The just-submitted section went hidden (its own controller changed
++		# on this very submit). Fall back to the nearest visible ancestor.
++		pos = 0
++		s = section
++		while s.prev_section:
++			s = s.prev_section
++			if s.id in chain_ids:
++				pos = chain_ids.index(s.id)
++				break
++	next_visible = chain[pos + 1] if pos + 1 < len(chain) else None
++	prev_visible = chain[pos - 1] if pos > 0 else None
++	section_total = len(chain)
++
++	destination = prev_visible if nav_direction == 'back' and prev_visible else next_visible
++	return chain_ids, next_visible, prev_visible, section_total, destination
++
++
+ def survey_section(request, survey_slug, section_name):
+ 
+ 	survey = resolve_survey(survey_slug)
+@@ -1908,6 +1995,17 @@
+ 	# session is usable for this survey; anything else falls back to the
+ 	# first-visit path. Trusting it blindly made the section lookup below raise
+ 	# an unhandled DoesNotExist — a 500 on a respondent URL.
++	production_completion = _production_completion_enabled(survey)
++	if production_completion:
++		completed = _production_completed_candidate(request, survey)
++		if completed:
++			receipt = request.session.get('respondent_completion_receipt') or {}
++			scope = receipt.get('scope') if isinstance(receipt, dict) else None
++			scope = scope or request.session.get('respondent_draft_scope')
++			posted_scope = request.POST.get('_ms_draft_scope')
++			if request.method == 'POST' and posted_scope and posted_scope != scope:
++				return HttpResponse('Этот черновик относится к другому прохождению опроса. Ответы не изменены.', status=409)
++			return _completed_pilot_redirect(request, survey, completed, section_name)
+ 	survey_session = None
+ 	cookie_session_id = request.session.get('survey_session_id')
+ 	if cookie_session_id:
+@@ -1917,11 +2015,18 @@
+ 			or candidate.survey.canonical_survey_id == survey.id
+ 		):
+ 			survey_session = candidate
++	if production_completion and request.method == 'POST':
++		posted_scope = request.POST.get('_ms_draft_scope')
++		scope_required = survey_session is not None and request.session.get('respondent_scope_required_session') == survey_session.pk
++		if survey_session is None or (scope_required and not posted_scope) or (posted_scope and posted_scope != request.session.get('respondent_draft_scope')):
++			return HttpResponse('Сессия опроса изменилась. Ответы не изменены. Откройте опрос заново.', status=409)
+ 	if survey_session is None:
+ 		survey_session = SurveySession(survey=survey, language=selected_language,
+ 		                              opened_by_kind=session_kind_for(request, survey))
+ 		survey_session.save()
+ 		request.session['survey_session_id'] = survey_session.id
++		if production_completion:
++			request.session['respondent_scope_required_session'] = survey_session.pk
+ 		emit_event(survey_session, 'session_start', build_session_start_metadata(request))
+ 		record_demo_open(survey_session, request)
+ 
+@@ -1986,47 +2091,71 @@
+ 		_remember_step(request, survey_session, section, survey)
+ 		form = SurveySectionAnswerForm(initial=request.POST, section=section, question=None, survey_session_id=request.session['survey_session_id'], language=selected_language)
+ 
+-		survey_session = SurveySession.objects.get(pk=request.session['survey_session_id'])
+ 		section_questions = section.questions()
+-		if strict_pilot:
++		nav_direction = request.POST.get('nav_direction', 'forward')
++		committed_completion = False
++		rejected_storage = False
++		if production_completion:
+ 			from django.db import transaction
+ 			with transaction.atomic():
++				survey_session = SurveySession.objects.select_for_update().get(pk=survey_session.pk)
++				if survey_session.end_datetime is not None:
++					return _completed_pilot_redirect(request, survey, survey_session, section_name)
++				if survey_session.is_deleted:
++					return HttpResponse('Сессия опроса недоступна. Ответы не изменены.', status=409)
+ 				vmap_final = save_section_answers(request.POST, survey_session, session_survey, section)
++				navigation = _navigation_after_submit(section, vmap_final, nav_direction)
++				finishing = navigation[-1] is None and nav_direction != 'back'
++				# Save-section refreshed the actual stored required state, not just
++				# the submitted form; do not mark completion if a write was dropped.
++				if finishing and strict_pilot and not survey_session.required_complete:
++					rejected_storage = True
++					transaction.set_rollback(True)
++				else:
++					# Isolate best-effort analytics from the answer transaction.
++					with transaction.atomic():
++						emit_event(survey_session, 'section_submit', {
++							'section_name': section.name, 'section_index': section_current,
++						})
++					survey_session.touch()
++					if finishing:
++						survey_session.mark_completed()
++						committed_completion = True
++						with transaction.atomic():
++							emit_event(survey_session, 'survey_complete')
++			if rejected_storage:
++				return return_to(section, 'Не удалось сохранить все обязательные ответы. Проверьте карточки и попробуйте снова.')
++			if committed_completion:
++				_remember_completed_pilot(request, survey, survey_session)
+ 		else:
+-			vmap_final = save_section_answers(request.POST, survey_session, session_survey, section)
+-
+-		emit_event(survey_session, 'section_submit', {
+-			'section_name': section.name, 'section_index': section_current,
+-		})
+-		survey_session.touch()
++			survey_session = SurveySession.objects.get(pk=request.session['survey_session_id'])
++			if strict_pilot:
++				from django.db import transaction
++				with transaction.atomic():
++					vmap_final = save_section_answers(request.POST, survey_session, session_survey, section)
++			else:
++				vmap_final = save_section_answers(request.POST, survey_session, session_survey, section)
++			navigation = _navigation_after_submit(section, vmap_final, nav_direction)
++
++		if not production_completion:
++			emit_event(survey_session, 'section_submit', {
++				'section_name': section.name, 'section_index': section_current,
++			})
++			survey_session.touch()
+ 
+ 		# Shared map (spec shared-map-layer): this session's marks become
+ 		# objects of every layer sourced from a geo question of this section.
+ 		# Runs last, after the answers are safe; it never raises.
+ 		from .layers import sync_question_layers_for_session
+-		sync_question_layers_for_session(survey_session, section_questions)
+-
+-		# Navigation walks the visible chain under the just-saved answers.
+-		chain = vmap_final.visible_sections
+-		chain_ids = [s.id for s in chain]
+-		if section.id in chain_ids:
+-			pos = chain_ids.index(section.id)
++		if production_completion:
++			try:
++				sync_question_layers_for_session(survey_session, section_questions)
++			except Exception:
++				logger.exception('Post-commit shared map sync failed; stored pilot answers are safe.')
+ 		else:
+-			# The just-submitted section went hidden (its own controller changed
+-			# on this very submit). Fall back to the nearest visible ancestor.
+-			pos = 0
+-			s = section
+-			while s.prev_section:
+-				s = s.prev_section
+-				if s.id in chain_ids:
+-					pos = chain_ids.index(s.id)
+-					break
+-		next_visible = chain[pos + 1] if pos + 1 < len(chain) else None
+-		prev_visible = chain[pos - 1] if pos > 0 else None
+-		section_total = len(chain)
+-
+-		nav_direction = request.POST.get('nav_direction', 'forward')
+-		destination = prev_visible if nav_direction == 'back' and prev_visible else next_visible
++			sync_question_layers_for_session(survey_session, section_questions)
++
++		chain_ids, next_visible, prev_visible, section_total, destination = navigation
+ 		_remember_step(request, survey_session, destination, survey)
+ 		def confirmed(response):
+ 			if _resume_enabled(survey):
+@@ -2763,6 +2892,43 @@
+ 	survey = resolve_survey(survey_slug)
+ 	if not _resume_enabled(survey):
+ 		return _survey_thanks_legacy(request, survey_slug)
++
++	if _production_completion_enabled(survey):
++		completed = _production_completed_candidate(request, survey)
++		if completed is None:
++			active = _resume_candidate(request, survey)
++			if not (active and request.session.get('respondent_draft_session') == active.pk and
++					request.session.get('respondent_resume_step') == '__completed__'):
++				return redirect('survey', survey_slug=str(survey.uuid))
++			# Compatibility for the small window between old final POST and
++			# thanks, if deployment happened while the respondent was navigating.
++			from django.db import transaction
++			from .required_state import missing_required
++			with transaction.atomic():
++				active = SurveySession.objects.select_for_update().get(pk=active.pk)
++				if active.is_deleted or missing_required(active) or not Answer.objects.filter(survey_session=active).exists():
++					# Avoid a stale '__completed__' marker redirect loop.
++					request.session.pop('respondent_resume_step', None)
++					return redirect('survey', survey_slug=str(survey.uuid))
++				if active.end_datetime is None:
++					active.mark_completed()
++					with transaction.atomic():
++						emit_event(active, 'survey_complete')
++			completed = active
++		mark_embeddable(request, survey)
++		completed_draft_scope = _remember_completed_pilot(request, survey, completed, seen=True)
++		lang = activate_survey_language(request, survey)
++		if request.session.get('survey_session_id') == completed.pk:
++			for key in ('survey_language', 'survey_session_id', 'respondent_draft_scope', 'respondent_draft_session', 'respondent_resume_step', 'respondent_scope_required_session'):
++				request.session.pop(key, None)
++		return render(request, 'survey_thanks.html', {
++			'survey': survey,
++			'thanks_html': resolve_thanks_html(survey.thanks_html, lang),
++			'completed_draft_scope': completed_draft_scope,
++			'respondent_pilot_design': True,
++			'lang': lang or 'en',
++			'continue_url': continue_url(survey, request.GET.get('next')),
++		})
+ 
+ 	# Allow access if user just completed the survey (has active session)
+ 	active = _resume_candidate(request, survey)
+--- a/survey/templates/partials/survey_section_partial.html
++++ b/survey/templates/partials/survey_section_partial.html
+@@ -83,6 +83,7 @@
+                   hx-swap="innerHTML"
+                   {% if preview %}hx-disable="true"{% endif %}>
+                 {% csrf_token %}
++                {% if respondent_resume_enabled and not entry and not preview %}<input type="hidden" name="_ms_draft_scope" value="{{ request.session.respondent_draft_scope|default:'' }}">{% endif %}
+                 {% for hidden in form.hidden_fields %}{{ hidden }}{% endfor %}
+                 {% if paper_page_mode %}{# the review of a photographed page (change paper-photo-entry): the questions printed on it, section by section, one form #}
+                     {% if paper_no_questions and not paper_map_mode %}<p class="text-muted">{% trans "Nothing to type on this page — it holds the map and its marks. Press Next." %}</p>{% endif %}
